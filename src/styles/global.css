@@ -1,19 +1,14 @@
+html,
 body {
   margin: 0;
   padding: 0;
+  width: 100%;
+  height: 100%;
+}
+
+body {
   background-color: #000000;
-  /*color: #ffffff;*/
-  color: #f4f0eb; /*warmer off-white for better readability*/
-  /*color: #EAEAEA;*/ /*slightly brighter off-white*/
+  color: #f4f0eb;
   font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
   line-height: 1.6;
-}
-
-a {
-  color: #59a6ff;
-  text-decoration: none;
-}
-
-a:hover {
-  color: #8fc3ff;
 }

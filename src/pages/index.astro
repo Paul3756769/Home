@@ -1,8 +1,8 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
-const page_title = "Home";
 ---
-<BaseLayout page_title={page_title}>
+
+<BaseLayout>
   <div class="content-box">
     <h1>Hi there! I am <span class="name-highlight">Paul</span></h1>
     <p>Nice to meet you!!</p>
@@ -10,7 +10,6 @@ const page_title = "Home";
 </BaseLayout>
 
 <style>
-
   .content-box {
     position: absolute;
     top: 50%;
@@ -22,6 +21,5 @@ const page_title = "Home";
   .name-highlight {
     color: #878787;
   }
-  
 </style>
 
