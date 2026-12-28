@@ -1,0 +1,48 @@
+---
+import BaseLayout from "../../layouts/BaseLayout.astro";
+
+const files = [
+  {
+    title: "Black Hole",
+    href: "/vibe/BlackHole.html",
+    note: "Rotating Black Hole Simulation with realistic raytracing (Kerr Metric)",
+  },
+];
+---
+
+<BaseLayout page_title="vibe-coded">
+  <p>here is some stuff i vibe-coded. dont read the code, because i haven't. but have fun!</p>
+
+  <ul class="vibe-list">
+    {
+      files.map((item) => (
+        <li>
+          <a href={item.href}>{item.title}</a>
+          {item.note && <span class="muted"> — {item.note}</span>}
+        </li>
+      ))
+    }
+  </ul>
+
+  <p class="back"><a href="/">back home</a></p>
+</BaseLayout>
+
+<style>
+  p {
+    margin: 0;
+  }
+
+  .vibe-list {
+    list-style: none;
+    padding: 0;
+    margin: 2rem 0 0;
+  }
+
+  .vibe-list li + li {
+    margin-top: 0.5rem;
+  }
+
+  .back {
+    margin-top: 2.5rem;
+  }
+</style>

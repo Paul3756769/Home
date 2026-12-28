@@ -1,27 +1,35 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
-const page_title = "Home";
+import SocialLinks from "../components/SocialLinks.astro";
 ---
-<BaseLayout page_title={page_title}>
-  <div class="content-box">
-    <h1>Hi there! I am <span class="name-highlight">Paul</span></h1>
-    <p>Nice to meet you!!</p>
+
+<BaseLayout>
+  <h1>Hi there! I am <span class="muted">Paul</span></h1>
+  <p>Nice to meet you!!</p>
+
+  <div class="links-row">
+    <SocialLinks />
+    <a href="/vibe/">vibe-coded</a>
   </div>
 </BaseLayout>
 
 <style>
-
-  .content-box {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    text-align: center;
+  h1 {
+    margin: 0 0 0.25rem;
+    font-size: 1.75rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
   }
 
-  .name-highlight {
-    color: #878787;
+  p {
+    margin: 0;
   }
-  
+
+  .links-row {
+    margin-top: 2rem;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1.5rem;
+  }
 </style>
-

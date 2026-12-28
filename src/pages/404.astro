@@ -1,34 +1,33 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
-const title = "404";
-const img_url = "/Homepage/404.gif";
-//const img_url = "/Homepage/tng.gif";
-//const img_url = "/Homepage/dumb-stupid.gif";
-//const img_url = "/Homepage/monkey_pc.gif";
-const alt_text = "404";
 ---
-<BaseLayout page_title={title}>
-  <div class="content-box">
-    <h1>Page does not exist</h1>
-    <img src={img_url} alt={alt_text} />
-    <p>Sorry for that.</p>
-  </div>
+
+<BaseLayout page_title="404">
+  <h1>Page does not exist</h1>
+  <img src="/Homepage/404.gif" alt="404" />
+  <p>Sorry for that.</p>
+  <p class="back"><a href="/">back home</a></p>
 </BaseLayout>
 
 <style>
-  .content-box {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    text-align: center;
+  h1 {
+    margin: 0 0 1rem;
+    font-size: 1.75rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
   }
 
-  .content-box h1,
-  .content-box p,
-  .content-box img {
-    position: relative;
-    z-index: 1;
+  img {
+    max-width: 100%;
+    display: block;
+    margin-bottom: 1rem;
+  }
+
+  p {
+    margin: 0;
+  }
+
+  .back {
+    margin-top: 1.5rem;
   }
 </style>
-
