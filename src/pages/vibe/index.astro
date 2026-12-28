@@ -10,9 +10,8 @@ const files = [
 ];
 ---
 
-<BaseLayout page_title="feel my vibe">
-  <h1>feel my vibe</h1>
-  <p class="muted">standalone html experiments.</p>
+<BaseLayout page_title="vibe-coded">
+  <p>here is some stuff i vibe-coded. dont read the code, because i haven't. but have fun!</p>
 
   <ul class="vibe-list">
     {
@@ -24,16 +23,11 @@ const files = [
       ))
     }
   </ul>
+
+  <p class="back"><a href="/">back home</a></p>
 </BaseLayout>
 
 <style>
-  h1 {
-    margin: 0 0 0.25rem;
-    font-size: 1.75rem;
-    font-weight: 600;
-    letter-spacing: -0.02em;
-  }
-
   p {
     margin: 0;
   }
@@ -46,5 +40,9 @@ const files = [
 
   .vibe-list li + li {
     margin-top: 0.5rem;
+  }
+
+  .back {
+    margin-top: 2.5rem;
   }
 </style>

@@ -23,11 +23,6 @@ const { page_title = "Home" } = Astro.props;
     </script>
   </head>
   <body>
-    <nav class="top-nav" aria-label="Primary navigation">
-      <a class="nav-home" href="/">home</a>
-      <a href="/vibe/">vibe</a>
-    </nav>
-
     <button
       id="theme-toggle"
       class="theme-toggle"
@@ -71,30 +66,6 @@ const { page_title = "Home" } = Astro.props;
 </html>
 
 <style>
-  .top-nav {
-    position: fixed;
-    top: 1.5rem;
-    left: 2rem;
-    display: flex;
-    align-items: center;
-    gap: 1.25rem;
-    font-size: 0.875rem;
-  }
-
-  .top-nav a {
-    color: var(--text-muted);
-    text-decoration: none;
-    transition: color 0.15s ease;
-  }
-
-  .top-nav a:hover {
-    color: var(--text);
-  }
-
-  .top-nav .nav-home {
-    font-weight: 600;
-  }
-
   .theme-toggle {
     position: fixed;
     top: 1.5rem;
