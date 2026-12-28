@@ -7,11 +7,8 @@ import SocialLinks from "../components/SocialLinks.astro";
   <h1>Hi there! I am <span class="muted">Paul</span></h1>
   <p>Nice to meet you!!</p>
 
-  <p class="vibe-link">
+  <div class="links-row">
     <a href="/vibe/">feel my vibe →</a>
-  </p>
-
-  <div class="socials-row">
     <SocialLinks />
   </div>
 </BaseLayout>
@@ -28,11 +25,11 @@ import SocialLinks from "../components/SocialLinks.astro";
     margin: 0;
   }
 
-  .vibe-link {
+  .links-row {
     margin-top: 2rem;
-  }
-
-  .socials-row {
-    margin-top: 2.5rem;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1.5rem;
   }
 </style>
