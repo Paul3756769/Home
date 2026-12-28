@@ -1,0 +1,1212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>KERR — Black Hole</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000000;
+    }
+    #gl-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    #fallback {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: #050608;
+      color: #d8e1ec;
+      font-family: system-ui, -apple-system, sans-serif;
+      text-align: center;
+    }
+    #fallback.visible { display: flex; }
+  </style>
+</head>
+<body>
+  <canvas id="gl-canvas" aria-label="Kerr Black Hole"></canvas>
+  <div id="fallback" role="alert">
+    <p id="fallback-msg">WebGL is unavailable in this browser.</p>
+  </div>
+  <script>
+(function () {
+  "use strict";
+
+  var MAX_SPIN = 0.998;
+
+  function clamp(val, minVal, maxVal) {
+    return Math.max(minVal, Math.min(maxVal, val));
+  }
+
+  function computeHorizons(a) {
+    var spin = clamp(a, -MAX_SPIN, MAX_SPIN);
+    var root = Math.sqrt(Math.max(1.0 - spin * spin, 0.0));
+    return { rPlus: 1.0 + root, rMinus: 1.0 - root };
+  }
+
+  function computeISCO(a) {
+    var spin = clamp(a, -MAX_SPIN, MAX_SPIN);
+    var absA = Math.abs(spin);
+    var oneMinusA2 = Math.max(1.0 - absA * absA, 1e-12);
+    var z1 = 1.0 + Math.cbrt(oneMinusA2) * (Math.cbrt(1.0 + absA) + Math.cbrt(1.0 - absA));
+    var z2 = Math.sqrt(3.0 * absA * absA + z1 * z1);
+    var term = Math.sqrt(Math.max((3.0 - z1) * (3.0 + z1 + 2.0 * z2), 0.0));
+    return spin >= 0.0 ? 3.0 + z2 - term : 3.0 + z2 + term;
+  }
+
+  function computeOrbitCamBasis(theta, phi, roll) {
+    var sinT = Math.max(Math.sin(theta), 0.0001);
+    var cosT = Math.cos(theta);
+    var cosP = Math.cos(phi);
+    var sinP = Math.sin(phi);
+
+    var eR = [sinT * cosP, sinT * sinP, cosT];
+    var eTheta = [cosT * cosP, cosT * sinP, -sinT];
+    var ePhi = [-sinP, cosP, 0.0];
+
+    var cR = Math.cos(roll || 0.0);
+    var sR = Math.sin(roll || 0.0);
+
+    return {
+      right: [
+        cR * ePhi[0] - sR * eTheta[0],
+        cR * ePhi[1] - sR * eTheta[1],
+        cR * ePhi[2] - sR * eTheta[2]
+      ],
+      up: [
+        -cR * eTheta[0] - sR * ePhi[0],
+        -cR * eTheta[1] - sR * ePhi[1],
+        -cR * eTheta[2] - sR * ePhi[2]
+      ],
+      forward: [-eR[0], -eR[1], -eR[2]]
+    };
+  }
+
+  /* GLSL Shader Suite */
+  /* ============================================================================
+   * 1. FULL-SCREEN QUAD VERTEX SHADER
+   * Maps a clip-space triangle/quad directly to [0, 1] UV coordinates.
+   * ========================================================================== */
+  var FULLSCREEN_VERT = [
+    'attribute vec2 aPosition;',
+    'varying vec2 vUv;',
+    '',
+    'void main() {',
+    '  vUv = aPosition * 0.5 + 0.5;',
+    '  gl_Position = vec4(aPosition, 0.0, 1.0);',
+    '}'
+  ].join('\n');
+
+  /* ============================================================================
+   * 2. EXACT KERR NULL GEODESIC RAYTRACER FRAGMENT SHADER
+   * Integrates Carter-separable Kerr geodesics in Mino time using inverse radius
+   * u = 1/r, singularity-free unit-sphere vector n in S^2, and frame-dragging
+   * azimuth phi_drag via 4th-order Runge-Kutta (RK4).
+   * ========================================================================== */
+  var RAYTRACE_FRAG = [
+    'precision highp float;',
+    '',
+    'varying vec2 vUv;',
+    '',
+    '/* Viewport, timing, and HDR encoding uniforms */',
+    'uniform vec2 uResolution;',
+    'uniform float uTime;',
+    'uniform float uHdrEncode;',
+    '',
+    '/* Camera Boyer-Lindquist position, 3D orthonormal basis, and optical framing */',
+    'uniform float uCamR;',
+    'uniform float uCamTheta;',
+    'uniform float uCamPhi;',
+    'uniform vec3 uCamRight;',
+    'uniform vec3 uCamUp;',
+    'uniform vec3 uCamForward;',
+    'uniform float uFov;',
+    '',
+    '/* Exact Kerr spacetime geometry uniforms (G = c = M = 1) */',
+    'uniform float uSpin;',
+    'uniform float uRPlus;',
+    'uniform float uIsco;',
+    '',
+    '/* Accretion disk, radiation, and overlay control uniforms */',
+    'uniform float uDiskOuter;',
+    'uniform float uDiskDensity;',
+    'uniform float uDiskTemp;',
+    'uniform float uDopplerStrength;',
+    'uniform float uFlowSpeed;',
+    'uniform float uShowErgosphere;',
+    'uniform float uShowJets;',
+    'uniform float uShowGrid;',
+    '',
+    '/* Mathematical constants */',
+    'const float PI = 3.14159265359;',
+    'const float TWO_PI = 6.28318530718;',
+    'const int MAX_STEPS = 168;',
+    '',
+    '/* ------------------------------------------------------------------------',
+    ' * Procedural Hash & Smooth 3D Value Noise',
+    ' * Provides fast, artifact-free turbulence for accretion filaments and sky.',
+    ' * ---------------------------------------------------------------------- */',
+    'float hash13(vec3 p3) {',
+    '  p3 = fract(p3 * 0.1031);',
+    '  p3 += dot(p3, p3.zyx + 31.32);',
+    '  return fract((p3.x + p3.y) * p3.z);',
+    '}',
+    '',
+    'vec3 hash33(vec3 p3) {',
+    '  p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));',
+    '  p3 += dot(p3, p3.yxz + 33.33);',
+    '  return fract((p3.xxy + p3.yxx) * p3.zyx);',
+    '}',
+    '',
+    '/* Trilinearly interpolated 3D value noise with Hermite smoothing */',
+    'float noise3D(vec3 p) {',
+    '  vec3 i = floor(p);',
+    '  vec3 f = fract(p);',
+    '  f = f * f * (3.0 - 2.0 * f);',
+    '',
+    '  float n000 = hash13(i + vec3(0.0, 0.0, 0.0));',
+    '  float n100 = hash13(i + vec3(1.0, 0.0, 0.0));',
+    '  float n010 = hash13(i + vec3(0.0, 1.0, 0.0));',
+    '  float n110 = hash13(i + vec3(1.0, 1.0, 0.0));',
+    '  float n001 = hash13(i + vec3(0.0, 0.0, 1.0));',
+    '  float n101 = hash13(i + vec3(1.0, 0.0, 1.0));',
+    '  float n011 = hash13(i + vec3(0.0, 1.0, 1.0));',
+    '  float n111 = hash13(i + vec3(1.0, 1.0, 1.0));',
+    '',
+    '  float nx00 = mix(n000, n100, f.x);',
+    '  float nx10 = mix(n010, n110, f.x);',
+    '  float nx01 = mix(n001, n101, f.x);',
+    '  float nx11 = mix(n011, n111, f.x);',
+    '',
+    '  float nxy0 = mix(nx00, nx10, f.y);',
+    '  float nxy1 = mix(nx01, nx11, f.y);',
+    '',
+    '  return mix(nxy0, nxy1, f.z);',
+    '}',
+    '',
+    '/* Four-octave fractal Brownian motion for sheared plasma and galactic dust */',
+    'float fbm4(vec3 p) {',
+    '  float sum = 0.0;',
+    '  float amp = 0.5;',
+    '  for (int i = 0; i < 4; i++) {',
+    '    sum += amp * noise3D(p);',
+    '    p = p * 2.03 + vec3(17.1, 31.7, 11.3);',
+    '    amp *= 0.5;',
+    '  }',
+    '  return sum;',
+    '}',
+    '',
+    '/* ------------------------------------------------------------------------',
+    ' * Physical Blackbody Radiator (Kelvin -> Linear RGB)',
+    ' * Approximates Planckian chromaticity from deep ember 1000 K up to',
+    ' * relativistic blueshifted 35,000 K incandescent plasma.',
+    ' * ---------------------------------------------------------------------- */',
+    'vec3 blackbodyColor(float kelvin) {',
+    '  float t = clamp(kelvin, 950.0, 38000.0) * 0.01;',
+    '  float r;',
+    '  float g;',
+    '  float b;',
+    '',
+    '  /* Red channel approximation */',
+    '  if (t <= 66.0) {',
+    '    r = 1.0;',
+    '  } else {',
+    '    r = clamp(1.292936 * pow(max(t - 60.0, 0.01), -0.133205), 0.0, 1.0);',
+    '  }',
+    '',
+    '  /* Green channel approximation */',
+    '  if (t <= 66.0) {',
+    '    g = clamp(0.390082 * log(max(t, 1.0)) - 0.631841, 0.0, 1.0);',
+    '  } else {',
+    '    g = clamp(1.129891 * pow(max(t - 60.0, 0.01), -0.075515), 0.0, 1.0);',
+    '  }',
+    '',
+    '  /* Blue channel approximation */',
+    '  if (t >= 66.0) {',
+    '    b = 1.0;',
+    '  } else if (t <= 19.0) {',
+    '    b = 0.0;',
+    '  } else {',
+    '    b = clamp(0.543207 * log(max(t - 10.0, 1.0)) - 1.196254, 0.0, 1.0);',
+    '  }',
+    '',
+    '  /* Convert sRGB blackbody chromaticity into linear radiance space */',
+    '  vec3 srgb = clamp(vec3(r, g, b), 0.0, 1.0);',
+    '  return pow(srgb, vec3(2.2));',
+    '}',
+    '',
+    '/* ------------------------------------------------------------------------',
+    ' * Background Celestial Sphere: Lensed Milky Way + Multi-Scale Starfield',
+    ' * Evaluated at the exact asymptotic escaped ray direction (u = 0, r -> inf).',
+    ' * ---------------------------------------------------------------------- */',
+    'vec3 starLayer(vec3 dir, float scale, float density, float brightness) {',
+    '  vec3 p = dir * scale;',
+    '  vec3 cell = floor(p);',
+    '  vec3 f = fract(p);',
+    '  vec3 rnd = hash33(cell);',
+    '',
+    '  /* Place one candidate star randomly inside the cell interior */',
+    '  vec3 center = 0.2 + 0.6 * rnd;',
+    '  float d = length(f - center);',
+    '  float present = step(1.0 - density, rnd.z);',
+    '',
+    '  /* Crisp anti-aliased radial core with realistic spectral color tint */',
+    '  float core = exp(-d * d * 110.0) * present;',
+    '  float halo = exp(-d * 18.0) * 0.16 * present;',
+    '  float mag = pow(max(rnd.x, 0.01), 3.0);',
+    '  float tempK = mix(3400.0, 16500.0, rnd.y * rnd.y);',
+    '  return blackbodyColor(tempK) * (core + halo) * mag * brightness;',
+    '}',
+    '',
+    'vec3 sampleBackgroundSky(vec3 dir) {',
+    '  vec3 d = normalize(dir);',
+    '',
+    '  /* Tilt galactic plane relative to the Kerr spin axis for rich Einstein rings */',
+    '  vec3 galUp = normalize(vec3(0.32, 0.36, 0.876));',
+    '  float galLat = dot(d, galUp);',
+    '  float band = exp(-galLat * galLat * 11.5);',
+    '  float wideBand = exp(-galLat * galLat * 2.6);',
+    '',
+    '  /* Sculpt warm dust clouds, dark galactic rift, and blue star-forming regions */',
+    '  float nLarge = fbm4(d * 3.8 + vec3(2.1, -1.3, 0.7));',
+    '  float nDetail = fbm4(d * 10.5 + vec3(nLarge * 1.4));',
+    '  float dustRift = smoothstep(0.42, 0.72, fbm4(d * 6.2 + vec3(4.3, 1.9, -2.5)));',
+    '  float coreGlow = pow(max(dot(d, normalize(vec3(-0.75, 0.56, -0.34))), 0.0), 5.0);',
+    '',
+    '  vec3 deepSpace = vec3(0.0025, 0.0038, 0.0085);',
+    '  vec3 nebulaCool = vec3(0.045, 0.085, 0.19) * wideBand * nLarge;',
+    '  vec3 nebulaWarm = vec3(0.24, 0.15, 0.095) * band * (0.45 + 0.85 * nDetail) * (0.55 + 1.4 * coreGlow);',
+    '  vec3 milkyWay = (nebulaCool + nebulaWarm) * (1.0 - 0.62 * dustRift * band);',
+    '',
+    '  /* Three octaves of pinpoint background stars */',
+    '  vec3 stars = vec3(0.0);',
+    '  stars += starLayer(d, 72.0, 0.14, 1.85);',
+    '  stars += starLayer(d, 145.0, 0.11, 0.95);',
+    '  stars += starLayer(d, 260.0, 0.09 + 0.18 * band, 0.45);',
+    '',
+    '  vec3 sky = deepSpace + milkyWay + stars;',
+    '',
+    '  /* Optional celestial latitude/longitude grid to visualize exact gravitational lensing */',
+    '  if (uShowGrid > 0.5) {',
+    '    float thetaSky = acos(clamp(d.z, -1.0, 1.0));',
+    '    float phiSky = atan(d.y, d.x + 1e-6);',
+    '    float latLines = abs(fract(thetaSky / (PI / 12.0) + 0.5) - 0.5);',
+    '    float lonLines = abs(fract(phiSky / (PI / 12.0) + 0.5) - 0.5);',
+    '    float eqLine = smoothstep(0.016, 0.003, abs(d.z));',
+    '    float gridLat = smoothstep(0.032, 0.008, latLines);',
+    '    float gridLon = smoothstep(0.032, 0.008, lonLines) * smoothstep(0.04, 0.18, sqrt(max(1.0 - d.z * d.z, 0.0)));',
+    '    float gridMask = max(gridLat, gridLon);',
+    '    sky += vec3(0.14, 0.48, 0.78) * gridMask * 0.52;',
+    '    sky += vec3(1.0, 0.68, 0.28) * eqLine * 0.75;',
+    '  }',
+    '',
+    '  return sky;',
+    '}',
+    '',
+    '/* ------------------------------------------------------------------------',
+    ' * Relativistic Kerr Accretion Disk Evaluation',
+    ' * Computes sheared Keplerian MRI plasma filaments, Novikov-Thorne radial',
+    ' * temperature profile, and exact Kerr Doppler + gravitational shift g.',
+    ' * ---------------------------------------------------------------------- */',
+    'float evaluateSpiralPlasma(float r, float phi, float a) {',
+    '  /* Dual-phase bounded shear prevents infinite texture winding over time */',
+    '  float rSafe = max(r, 1.05);',
+    '  float omegaK = 1.0 / (pow(rSafe, 1.5) + a);',
+    '  float logR = log(rSafe);',
+    '  float baseRot = uTime * uFlowSpeed * 0.32;',
+    '  float shearRate = 0.09 * uFlowSpeed;',
+    '  float p0 = fract(uTime * shearRate);',
+    '  float p1 = fract(uTime * shearRate + 0.5);',
+    '  float blend = abs(2.0 * p0 - 1.0);',
+    '',
+    '  /* Logarithmic spiral twist with seamless 2*PI circular sampling (zero seam) */',
+    '  float phi0 = phi - baseRot - omegaK * (p0 * 7.5) + 4.8 * logR;',
+    '  float phi1 = phi - baseRot - omegaK * (p1 * 7.5) + 4.8 * logR;',
+    '',
+    '  vec3 coord0 = vec3(cos(phi0) * 1.85, sin(phi0) * 1.85, logR * 5.2);',
+    '  vec3 coord1 = vec3(cos(phi1) * 1.85, sin(phi1) * 1.85, logR * 5.2 + 3.7);',
+    '',
+    '  float f0 = fbm4(coord0);',
+    '  float f1 = fbm4(coord1);',
+    '  float filament = mix(f0, f1, blend);',
+    '',
+    '  /* Fine high-frequency magnetic rings & eddies for cinematic detail */',
+    '  float finePhi = phi - baseRot * 1.6 + 8.5 * logR;',
+    '  float fineStrands = noise3D(vec3(cos(finePhi) * 3.4, sin(finePhi) * 3.4, logR * 13.0));',
+    '  float radialRings = 0.55 + 0.45 * sin(logR * 22.0 + filament * 4.5);',
+    '',
+    '  float pattern = mix(filament, fineStrands, 0.36) * (0.72 + 0.28 * radialRings);',
+    '  return clamp(pattern, 0.0, 1.0);',
+    '}',
+    '',
+    '/* Exact relativistic redshift factor g = nu_obs / nu_em for equatorial plasma */',
+    'float computeDiskRedshift(float r, float a, float Lz, float Eraw) {',
+    '  /* Clamp effective orbital radius near ISCO for smooth magnetized plunge */',
+    '  float rOrb = max(r, max(uIsco, uRPlus + 0.14));',
+    '  float r32 = pow(rOrb, 1.5);',
+    '  float omegaK = 1.0 / (r32 + a);',
+    '  float radical = max(rOrb * rOrb * rOrb - 3.0 * rOrb * rOrb + 2.0 * a * r32, 0.12);',
+    '  float ut = (r32 + a) / sqrt(radical);',
+    '',
+    '  /* Inside ISCO, blend smoothly toward local Kerr frame-dragging redshift */',
+    '  float denom = max(1.0 - omegaK * Lz, 0.19);',
+    '  float gExact = 1.0 / max(Eraw * ut * denom, 0.12);',
+    '  if (r < uIsco) {',
+    '    float plungeT = clamp((r - uRPlus) / max(uIsco - uRPlus, 0.05), 0.0, 1.0);',
+    '    gExact *= mix(0.68, 1.0, plungeT);',
+    '  }',
+    '',
+    '  /* Apply user Doppler intensity exponent (1.0 = physical Kerr shift, 0.0 = off) */',
+    '  return pow(clamp(gExact, 0.22, 3.15), uDopplerStrength);',
+    '}',
+    '',
+    '/* Evaluate accretion disk emission (rgb) and optical opacity (alpha) at (r, phi) */',
+    'vec4 evaluateAccretionDisk(float r, float phi, float a, float Lz, float Eraw, float slopeCos) {',
+    '  if (uDiskDensity <= 0.001 || r <= uRPlus * 1.03 || r >= uDiskOuter * 1.15) {',
+    '    return vec4(0.0);',
+    '  }',
+    '',
+    '  /* Novikov-Thorne radial envelope: crisp inner peak outside ISCO + tenuous plunge */',
+    '  float innerEdge = uIsco;',
+    '  float mainDisk = smoothstep(innerEdge * 0.90, innerEdge * 1.16, r);',
+    '  float plungeWisp = 0.22 * smoothstep(uRPlus * 1.04, innerEdge, r) * (1.0 - mainDisk);',
+    '  float outerFade = 1.0 - smoothstep(uDiskOuter * 0.58, uDiskOuter * 1.05, r);',
+    '  float radialFalloff = pow(max(innerEdge / max(r, innerEdge), 0.01), 1.38);',
+    '',
+    '  /* Combine sheared MRI filaments with bright inner magnetic turbulence */',
+    '  float plasma = evaluateSpiralPlasma(r, phi, a);',
+    '  float filamentContrast = smoothstep(0.18, 0.86, plasma);',
+    '  float hotStreak = pow(filamentContrast, 2.2);',
+    '',
+    '  float baseDensity = (mainDisk * (0.28 + 1.15 * filamentContrast) + plungeWisp * (0.35 + filamentContrast)) * outerFade;',
+    '  if (baseDensity <= 0.001) {',
+    '    return vec4(0.0);',
+    '  }',
+    '',
+    '  /* Oblique grazing rays traverse greater optical depth, illuminating photon rings */',
+    '  float pathFactor = clamp(0.65 / max(abs(slopeCos), 0.16), 0.75, 3.2);',
+    '  float g = computeDiskRedshift(r, a, Lz, Eraw);',
+    '',
+    '  /* Local rest-frame temperature profile shifted by relativistic Doppler factor g */',
+    '  float rNorm = max(r / max(innerEdge * 1.25, 1.2), 0.65);',
+    '  float tempEm = uDiskTemp * pow(rNorm, -0.58) * (0.78 + 0.42 * hotStreak);',
+    '  float tempObs = tempEm * pow(g, 1.12);',
+    '  vec3 spectrum = blackbodyColor(tempObs);',
+    '',
+    '  /* Relativistic beaming (intensity ~ g^3.3 balanced for dramatic HDR dynamic range) */',
+    '  float beaming = pow(g, 3.3);',
+    '  float luminance = (0.42 + 1.95 * radialFalloff) * (0.55 + 1.45 * hotStreak) * beaming;',
+    '  float opticalDepth = clamp(baseDensity * uDiskDensity * pathFactor * 0.72, 0.0, 2.8);',
+    '  float alpha = 1.0 - exp(-opticalDepth);',
+    '',
+    '  vec3 emission = spectrum * luminance * uDiskDensity * (0.65 + 0.35 * pathFactor) * alpha;',
+    '  return vec4(emission, alpha);',
+    '}',
+    '',
+    '/* ------------------------------------------------------------------------',
+    ' * Exact Mino-Time Kerr Geodesic Derivative Evaluator',
+    ' * State vector packed as: u (1/r), vu (du/dtau), nVec (unit S^2), vnVec.',
+    ' * Completely non-singular across both poles (n_z = +/-1) and r -> infinity.',
+    ' * ---------------------------------------------------------------------- */',
+    'void geodesicDeriv(',
+    '  float u, float vu, vec3 nVec, vec3 vnVec,',
+    '  float a, float a2, float Lz, float Q, float K, float C, float QL2,',
+    '  out float du, out float dvu, out vec3 dn, out vec3 dvn, out float dPhiDrag',
+    ') {',
+    '  du = vu;',
+    '  dvu = C * u + 3.0 * K * u * u - 2.0 * a2 * Q * u * u * u;',
+    '',
+    '  /* Exact constrained harmonic + oblate spin force on unit sphere S^2 */',
+    '  float nz = nVec.z;',
+    '  float lam = -(QL2 + 2.0 * a2 * nz * nz);',
+    '  dn = vnVec;',
+    '  dvn = lam * nVec + vec3(0.0, 0.0, a2 * nz);',
+    '',
+    '  /* Pure Lense-Thirring frame-dragging azimuthal rate (zero pole singularity) */',
+    '  float deltaU = max(1.0 - 2.0 * u + a2 * u * u, 0.0002);',
+    '  dPhiDrag = -(a * u * (2.0 - a * Lz * u)) / deltaU;',
+    '}',
+    '',
+    '/* ------------------------------------------------------------------------',
+    ' * Main Pixel Entrypoint: ZAMO Camera -> RK4 Geodesic Trace -> Radiative Transfer',
+    ' * ---------------------------------------------------------------------- */',
+    'void main() {',
+    '  /* Map fragment UV to aspect-corrected normalized camera screen coordinates */',
+    '  vec2 screen = (gl_FragCoord.xy / uResolution.xy) * 2.0 - 1.0;',
+    '  float aspect = uResolution.x / max(uResolution.y, 1.0);',
+    '  screen.x *= aspect;',
+    '',
+    '  /* Compute local Boyer-Lindquist basis (eR, eTheta, ePhi) at the camera */',
+    '  float mu0 = cos(uCamTheta);',
+    '  float sin0 = max(sin(uCamTheta), 0.0001);',
+    '  float cPhi0 = cos(uCamPhi);',
+    '  float sPhi0 = sin(uCamPhi);',
+    '  vec3 eR = vec3(sin0 * cPhi0, sin0 * sPhi0, mu0);',
+    '  vec3 eTheta = vec3(mu0 * cPhi0, mu0 * sPhi0, -sin0);',
+    '  vec3 ePhi = vec3(-sPhi0, cPhi0, 0.0);',
+    '',
+    '  /* Project screen ray through arbitrary 3D orthonormal camera basis */',
+    '  float tanHalfFov = tan(radians(uFov) * 0.5);',
+    '  vec3 rayWorld = normalize(',
+    '    uCamForward',
+    '    + screen.x * tanHalfFov * uCamRight',
+    '    + screen.y * tanHalfFov * uCamUp',
+    '  );',
+    '  float nr = dot(rayWorld, eR);',
+    '  float ntheta = dot(rayWorld, eTheta);',
+    '  float nphi = dot(rayWorld, ePhi);',
+    '',
+    '  /* Evaluate Kerr metric functions at the ZAMO camera location (r0, theta0, phi0) */',
+    '  float a = uSpin;',
+    '  float a2 = a * a;',
+    '  float r0 = uCamR;',
+    '  float Sigma0 = r0 * r0 + a2 * mu0 * mu0;',
+    '  float Delta0 = max(r0 * r0 - 2.0 * r0 + a2, 0.0001);',
+    '  float A0 = (r0 * r0 + a2) * (r0 * r0 + a2) - a2 * Delta0 * sin0 * sin0;',
+    '  float omega0 = (2.0 * a * r0) / A0;',
+    '  float alpha0 = sqrt((Sigma0 * Delta0) / A0);',
+    '',
+    '  /* Conserved photon angular momentum Lz, energy E, and Carter constant Q */',
+    '  float LzRaw = -nphi * sqrt(A0 / Sigma0) * sin0;',
+    '  float Eraw = max(alpha0 + omega0 * LzRaw, 0.0001);',
+    '  float Lz = LzRaw / Eraw;',
+    '  float Q = (Sigma0 / (Eraw * Eraw)) * ntheta * ntheta',
+    '          + mu0 * mu0 * ((A0 / (Sigma0 * Eraw * Eraw)) * nphi * nphi - a2);',
+    '  float K = Q + (Lz - a) * (Lz - a);',
+    '  float C = a2 - Q - Lz * Lz;',
+    '  float QL2 = Q + Lz * Lz;',
+    '',
+    '  /* Initialize backward-traced Mino-time state (u, vu, nVec, vnVec, phiDrag) */',
+    '  float u = 1.0 / r0;',
+    '  float vu = -u * u * (sqrt(Sigma0 * Delta0) / Eraw) * nr;',
+    '  vec3 nVec = eR;',
+    '',
+    '  float vTh0 = (sqrt(Sigma0) / Eraw) * ntheta;',
+    '  float vPh0 = (sqrt(A0 / Sigma0) / Eraw) * nphi;',
+    '  vec3 vnVec = vTh0 * eTheta + vPh0 * ePhi;',
+    '  float phiDrag = 0.0;',
+    '',
+    '  /* Horizon capture threshold in inverse-radius space u = 1/r */',
+    '  float uHorizon = 1.0 / (uRPlus * 1.012);',
+    '  float invSpeedN = 1.0 / (sqrt(max(QL2 + a2, 0.01)) + 0.55);',
+    '',
+    '  /* Radiative transfer accumulators along the curved null geodesic */',
+    '  vec3 accumLight = vec3(0.0);',
+    '  float transmittance = 1.0;',
+    '  bool captured = false;',
+    '  bool escaped = false;',
+    '  float minR = r0;',
+    '',
+    '  /* Track previous signed distance to ergosphere for clean surface intersection */',
+    '  float rErgPrev = 1.0 + sqrt(max(1.0 - a2 * nVec.z * nVec.z, 0.0));',
+    '  float ergSignPrev = r0 - rErgPrev;',
+    '',
+    '  /* Adaptive 4th-order Runge-Kutta geodesic marching loop */',
+    '  for (int step = 0; step < MAX_STEPS; step++) {',
+    '    if (u >= uHorizon) {',
+    '      captured = true;',
+    '      break;',
+    '    }',
+    '    if (u <= 0.0 && vu < 0.0) {',
+    '      escaped = true;',
+    '      break;',
+    '    }',
+    '    if (transmittance < 0.015) {',
+    '      break;',
+    '    }',
+    '',
+    '    /* Choose adaptive Mino-time step balancing photon-ring sharpness & speed */',
+    '    float dtU = 0.062 / (abs(vu) + 3.1 * max(u, 0.0) + 0.24);',
+    '    float dtN = 0.082 * invSpeedN;',
+    '    float dt = min(dtU, dtN);',
+    '',
+    '    /* Store state before RK4 update for sub-step equatorial & ergosphere crossings */',
+    '    float uPrev = u;',
+    '    vec3 nPrev = nVec;',
+    '    float phiPrev = phiDrag;',
+    '',
+    '    /* RK4 Stage 1 */',
+    '    float k1u, k1vu, k1p;',
+    '    vec3 k1n, k1vn;',
+    '    geodesicDeriv(u, vu, nVec, vnVec, a, a2, Lz, Q, K, C, QL2, k1u, k1vu, k1n, k1vn, k1p);',
+    '',
+    '    /* RK4 Stage 2 */',
+    '    float k2u, k2vu, k2p;',
+    '    vec3 k2n, k2vn;',
+    '    geodesicDeriv(',
+    '      u + 0.5 * dt * k1u, vu + 0.5 * dt * k1vu,',
+    '      nVec + 0.5 * dt * k1n, vnVec + 0.5 * dt * k1vn,',
+    '      a, a2, Lz, Q, K, C, QL2, k2u, k2vu, k2n, k2vn, k2p',
+    '    );',
+    '',
+    '    /* RK4 Stage 3 */',
+    '    float k3u, k3vu, k3p;',
+    '    vec3 k3n, k3vn;',
+    '    geodesicDeriv(',
+    '      u + 0.5 * dt * k2u, vu + 0.5 * dt * k2vu,',
+    '      nVec + 0.5 * dt * k2n, vnVec + 0.5 * dt * k2vn,',
+    '      a, a2, Lz, Q, K, C, QL2, k3u, k3vu, k3n, k3vn, k3p',
+    '    );',
+    '',
+    '    /* RK4 Stage 4 */',
+    '    float k4u, k4vu, k4p;',
+    '    vec3 k4n, k4vn;',
+    '    geodesicDeriv(',
+    '      u + dt * k3u, vu + dt * k3vu,',
+    '      nVec + dt * k3n, vnVec + dt * k3vn,',
+    '      a, a2, Lz, Q, K, C, QL2, k4u, k4vu, k4n, k4vn, k4p',
+    '    );',
+    '',
+    '    /* Combine RK4 increments */',
+    '    float dt6 = dt * 0.16666667;',
+    '    u += dt6 * (k1u + 2.0 * k2u + 2.0 * k3u + k4u);',
+    '    vu += dt6 * (k1vu + 2.0 * k2vu + 2.0 * k3vu + k4vu);',
+    '    nVec += dt6 * (k1n + 2.0 * k2n + 2.0 * k3n + k4n);',
+    '    vnVec += dt6 * (k1vn + 2.0 * k2vn + 2.0 * k3vn + k4vn);',
+    '    phiDrag += dt6 * (k1p + 2.0 * k2p + 2.0 * k3p + k4p);',
+    '',
+    '    /* Check if ray reached asymptotic infinity (u <= 0) and interpolate exact sky direction */',
+    '    if (u <= 0.0) {',
+    '      float tInf = clamp(uPrev / max(uPrev - u, 0.00001), 0.0, 1.0);',
+    '      nVec = normalize(mix(nPrev, nVec, tInf));',
+    '      phiDrag = mix(phiPrev, phiDrag, tInf);',
+    '      escaped = true;',
+    '      break;',
+    '    }',
+    '',
+    '    float rCurr = 1.0 / max(u, 0.0001);',
+    '    minR = min(minR, rCurr);',
+    '',
+    '    /* 1) Exact Equatorial Accretion Disk Crossing (n_z changes sign) */',
+    '    if (uDiskDensity > 0.001 && nPrev.z * nVec.z <= 0.0) {',
+    '      float denomCross = nPrev.z - nVec.z;',
+    '      float tCross = abs(denomCross) > 1e-6 ? clamp(nPrev.z / denomCross, 0.0, 1.0) : 0.5;',
+    '      float uHit = mix(uPrev, u, tCross);',
+    '      if (uHit > 0.001 && uHit < uHorizon) {',
+    '        float rHit = 1.0 / uHit;',
+    '        vec3 nHit = normalize(mix(nPrev, nVec, tCross));',
+    '        float phiHit = atan(nHit.y, nHit.x + 1e-6) + mix(phiPrev, phiDrag, tCross);',
+    '',
+    '        /* Compute disk emission with oblique grazing enhancement for photon rings */',
+    '        float slopeCos = vnVec.z / max(sqrt(QL2 + 1.0), 0.5);',
+    '        vec4 disk = evaluateAccretionDisk(rHit, phiHit, a, Lz, Eraw, slopeCos);',
+    '        accumLight += transmittance * disk.rgb;',
+    '        transmittance *= (1.0 - disk.a);',
+    '      }',
+    '    }',
+    '',
+    '    /* 2) Subtle 3D Volumetric Disk Corona Haze for Edge-On Atmospheric Depth */',
+    '    if (uDiskDensity > 0.001 && rCurr > uIsco * 0.85 && rCurr < uDiskOuter * 1.08) {',
+    '      float zHeight = abs(nVec.z) * rCurr;',
+    '      float scaleH = 0.14 + 0.065 * sqrt(max(rCurr - uIsco * 0.8, 0.0));',
+    '      if (zHeight < scaleH * 2.4) {',
+    '        float vertical = exp(-(zHeight * zHeight) / max(scaleH * scaleH, 0.01));',
+    '        float outerFade = 1.0 - smoothstep(uDiskOuter * 0.55, uDiskOuter * 1.06, rCurr);',
+    '        float innerFade = smoothstep(uIsco * 0.85, uIsco * 1.25, rCurr);',
+    '        float gCorona = computeDiskRedshift(rCurr, a, Lz, Eraw);',
+    '        float ds = abs(rCurr - 1.0 / max(uPrev, 0.0001)) + dt * rCurr * 0.25;',
+    '        vec3 coronaCol = blackbodyColor(uDiskTemp * 0.78 * pow(gCorona, 1.05));',
+    '        float coronaAmt = vertical * outerFade * innerFade * uDiskDensity * pow(gCorona, 2.6) * clamp(ds, 0.0, 0.5) * 0.085;',
+    '        accumLight += transmittance * coronaCol * coronaAmt;',
+    '        transmittance *= exp(-coronaAmt * 0.22);',
+    '      }',
+    '    }',
+    '',
+    '    /* 3) Optional Exact Oblate Kerr Ergosphere Surface Overlay (r_erg = 1 + sqrt(1 - a^2 mu^2)) */',
+    '    if (uShowErgosphere > 0.5 && abs(a) > 0.01) {',
+    '      float rErgCurr = 1.0 + sqrt(max(1.0 - a2 * nVec.z * nVec.z, 0.0));',
+    '      float ergSignCurr = rCurr - rErgCurr;',
+    '      if (ergSignPrev * ergSignCurr <= 0.0 && rCurr > uRPlus * 1.01) {',
+    '        float denomErg = ergSignPrev - ergSignCurr;',
+    '        float tErg = abs(denomErg) > 1e-6 ? clamp(ergSignPrev / denomErg, 0.0, 1.0) : 0.5;',
+    '        vec3 nErg = normalize(mix(nPrev, nVec, tErg));',
+    '        float phiErg = atan(nErg.y, nErg.x + 1e-6) + mix(phiPrev, phiDrag, tErg);',
+    '',
+    '        /* Frame-dragged latitude/longitude holographic wireframe on the ergosphere */',
+    '        float dragAnim = phiErg - uTime * a * 0.45;',
+    '        float latWave = abs(fract(acos(clamp(nErg.z, -1.0, 1.0)) / (PI / 8.0) + 0.5) - 0.5);',
+    '        float lonWave = abs(fract(dragAnim / (PI / 8.0) + 0.5) - 0.5);',
+    '        float wire = max(smoothstep(0.055, 0.012, latWave), smoothstep(0.055, 0.012, lonWave));',
+    '        float grazing = smoothstep(0.85, 0.12, abs(vu) / (abs(vu) + 0.65));',
+    '',
+    '        vec3 ergColor = mix(vec3(0.18, 0.72, 1.0), vec3(0.62, 0.35, 1.0), 0.35 + 0.35 * abs(nErg.z));',
+    '        float ergAlpha = clamp(0.12 + 0.28 * grazing + 0.35 * wire, 0.0, 0.65);',
+    '        accumLight += transmittance * ergColor * ergAlpha * 0.95;',
+    '        transmittance *= (1.0 - ergAlpha * 0.25);',
+    '      }',
+    '      ergSignPrev = ergSignCurr;',
+    '    }',
+    '',
+    '    /* 4) Optional Blandford-Znajek Relativistic Polar Synchrotron Jets (power ~ a^2) */',
+    '    if (uShowJets > 0.5 && a2 > 0.02 && rCurr > uRPlus * 1.15 && rCurr < 26.0) {',
+    '      float absZ = abs(nVec.z) * rCurr;',
+    '      float cylR = sqrt(max(1.0 - nVec.z * nVec.z, 0.0)) * rCurr;',
+    '      /* Parabolic magnetic collimation profile: R_jet ~ z^0.58 */',
+    '      float jetRadius = 0.42 + 0.26 * pow(max(absZ, 0.1), 0.58);',
+    '      if (absZ > 0.9 && cylR < jetRadius * 2.2) {',
+    '        float radialJet = exp(-(cylR * cylR) / max(jetRadius * jetRadius, 0.05));',
+    '        float axialFade = smoothstep(0.9, 2.4, absZ) * exp(-absZ * 0.085);',
+    '        float phiJet = atan(nVec.y, nVec.x + 1e-6) + phiDrag;',
+    '        float helix = 0.55 + 0.45 * sin(phiJet * 2.0 - absZ * 1.6 + uTime * uFlowSpeed * 3.8 * sign(a));',
+    '        float jetTurb = noise3D(vec3(cos(phiJet) * 1.6, sin(phiJet) * 1.6, absZ * 0.7 - uTime * uFlowSpeed * 1.9));',
+    '        float jetStep = clamp(dt * rCurr * 0.35, 0.0, 0.45);',
+    '        vec3 jetCol = mix(vec3(0.28, 0.58, 1.0), vec3(0.85, 0.55, 1.0), 1.0 - radialJet);',
+    '        float jetEmit = radialJet * axialFade * (0.45 + 0.75 * helix * jetTurb) * a2 * jetStep * 0.58;',
+    '        accumLight += transmittance * jetCol * jetEmit;',
+    '      }',
+    '    }',
+    '  }',
+    '',
+    '  /* Composite escaped background sky with exact frame-dragging rotation around spin axis */',
+    '  if (escaped && !captured && transmittance > 0.01) {',
+    '    float cDrag = cos(phiDrag);',
+    '    float sDrag = sin(phiDrag);',
+    '    vec3 skyDir = vec3(',
+    '      nVec.x * cDrag - nVec.y * sDrag,',
+    '      nVec.x * sDrag + nVec.y * cDrag,',
+    '      nVec.z',
+    '    );',
+    '    accumLight += transmittance * sampleBackgroundSky(skyDir);',
+    '  }',
+    '',
+    '  /* Subtle relativistic photon-sphere glow hugging the critical shadow rim */',
+    '  if (uDiskDensity > 0.01 && !captured) {',
+    '    float photonGlow = exp(-max(minR - uRPlus * 1.08, 0.0) * 3.8) * 0.09 * uDiskDensity;',
+    '    accumLight += vec3(1.0, 0.76, 0.48) * photonGlow * transmittance;',
+    '  }',
+    '',
+    '  /* Guard against any non-finite arithmetic and optionally pseudo-HDR encode for RGBA8 */',
+    '  vec3 finalColor = max(accumLight, vec3(0.0));',
+    '  if (uHdrEncode > 0.5) {',
+    '    finalColor = finalColor / (finalColor + vec3(2.0));',
+    '  }',
+    '',
+    '  gl_FragColor = vec4(finalColor, 1.0);',
+    '}'
+  ].join('\n');
+
+  /* ============================================================================
+   * 3. HDR BRIGHT-PASS EXTRACTION SHADER (FOR MULTI-SCALE BLOOM)
+   * Soft-knee luminance extraction isolates incandescent plasma & photon rings.
+   * ========================================================================== */
+  var BRIGHT_FRAG = [
+    'precision highp float;',
+    '',
+    'varying vec2 vUv;',
+    'uniform sampler2D uSceneTex;',
+    'uniform float uThreshold;',
+    'uniform float uHdrEncode;',
+    '',
+    'vec3 decodeHdr(vec3 c) {',
+    '  if (uHdrEncode > 0.5) {',
+    '    return (2.0 * c) / max(vec3(1.0) - c, vec3(0.02));',
+    '  }',
+    '  return c;',
+    '}',
+    '',
+    'void main() {',
+    '  vec3 col = decodeHdr(texture2D(uSceneTex, vUv).rgb);',
+    '  float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));',
+    '  float knee = 0.45;',
+    '  float soft = clamp(lum - uThreshold + knee, 0.0, 2.0 * knee);',
+    '  soft = (soft * soft) / (4.0 * knee + 0.0001);',
+    '  float contrib = max(soft, lum - uThreshold) / max(lum, 0.0001);',
+    '  vec3 bright = col * max(contrib, 0.0);',
+    '',
+    '  if (uHdrEncode > 0.5) {',
+    '    bright = bright / (bright + vec3(2.0));',
+    '  }',
+    '  gl_FragColor = vec4(bright, 1.0);',
+    '}'
+  ].join('\n');
+
+  /* ============================================================================
+   * 4. SEPARABLE 9-TAP GAUSSIAN BLUR SHADER
+   * Executed horizontally and vertically across half-res and quarter-res FBOs.
+   * ========================================================================== */
+  var BLUR_FRAG = [
+    'precision highp float;',
+    '',
+    'varying vec2 vUv;',
+    'uniform sampler2D uTex;',
+    'uniform vec2 uDirection;',
+    'uniform vec2 uTexelSize;',
+    'uniform float uHdrEncode;',
+    '',
+    'vec3 sampleLin(vec2 uv) {',
+    '  vec3 c = texture2D(uTex, clamp(uv, 0.001, 0.999)).rgb;',
+    '  if (uHdrEncode > 0.5) {',
+    '    return (2.0 * c) / max(vec3(1.0) - c, vec3(0.02));',
+    '  }',
+    '  return c;',
+    '}',
+    '',
+    'void main() {',
+    '  vec2 stepUv = uDirection * uTexelSize;',
+    '  vec3 sum = sampleLin(vUv) * 0.2270270;',
+    '  sum += sampleLin(vUv + stepUv * 1.384615) * 0.3162162;',
+    '  sum += sampleLin(vUv - stepUv * 1.384615) * 0.3162162;',
+    '  sum += sampleLin(vUv + stepUv * 3.230769) * 0.0702703;',
+    '  sum += sampleLin(vUv - stepUv * 3.230769) * 0.0702703;',
+    '',
+    '  if (uHdrEncode > 0.5) {',
+    '    sum = sum / (sum + vec3(2.0));',
+    '  }',
+    '  gl_FragColor = vec4(sum, 1.0);',
+    '}'
+  ].join('\n');
+
+  /* ============================================================================
+   * 5. FINAL CINEMATIC COMPOSITOR + ACES FILMIC TONE-MAPPING SHADER
+   * Blends the crisp HDR geodesic scene with tight + wide bloom halos, subtle
+   * edge lens dispersion, ACES filmic roll-off, vignette, and sRGB gamma.
+   * ========================================================================== */
+  var COMPOSITE_FRAG = [
+    'precision highp float;',
+    '',
+    'varying vec2 vUv;',
+    'uniform sampler2D uSceneTex;',
+    'uniform sampler2D uBloomTightTex;',
+    'uniform sampler2D uBloomWideTex;',
+    'uniform float uBloomIntensity;',
+    'uniform float uExposure;',
+    'uniform float uHdrEncode;',
+    '',
+    'vec3 decodeHdr(vec3 c) {',
+    '  if (uHdrEncode > 0.5) {',
+    '    return (2.0 * c) / max(vec3(1.0) - c, vec3(0.02));',
+    '  }',
+    '  return c;',
+    '}',
+    '',
+    '/* Narkowicz ACES Filmic tone-mapping curve for smooth incandescent highlights */',
+    'vec3 acesFilmic(vec3 x) {',
+    '  const float a = 2.51;',
+    '  const float b = 0.03;',
+    '  const float c = 2.43;',
+    '  const float d = 0.59;',
+    '  const float e = 0.14;',
+    '  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);',
+    '}',
+    '',
+    'void main() {',
+    '  /* Ultra-subtle radial lens chromatic dispersion toward frame corners */',
+    '  vec2 centered = vUv - 0.5;',
+    '  float r2 = dot(centered, centered);',
+    '  vec2 disp = centered * (0.0022 * r2);',
+    '',
+    '  vec3 sceneR = decodeHdr(texture2D(uSceneTex, clamp(vUv + disp, 0.0, 1.0)).rgb);',
+    '  vec3 sceneG = decodeHdr(texture2D(uSceneTex, vUv).rgb);',
+    '  vec3 sceneB = decodeHdr(texture2D(uSceneTex, clamp(vUv - disp, 0.0, 1.0)).rgb);',
+    '  vec3 scene = vec3(sceneR.r, sceneG.g, sceneB.b);',
+    '',
+    '  /* Combine tight inner photon-ring bloom and wide atmospheric glare */',
+    '  vec3 bloomTight = decodeHdr(texture2D(uBloomTightTex, vUv).rgb);',
+    '  vec3 bloomWide = decodeHdr(texture2D(uBloomWideTex, vUv).rgb);',
+    '  vec3 hdr = scene + (bloomTight * 0.55 + bloomWide * 0.72) * uBloomIntensity;',
+    '',
+    '  /* Apply exposure, ACES filmic tone map, subtle vignette, and gamma correction */',
+    '  vec3 mapped = acesFilmic(hdr * uExposure);',
+    '  float vignette = 1.0 - 0.24 * r2;',
+    '  mapped *= clamp(vignette, 0.72, 1.0);',
+    '  vec3 srgb = pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2));',
+    '',
+    '  gl_FragColor = vec4(srgb, 1.0);',
+    '}'
+  ].join('\n');
+
+  /* ============================================================================
+   * 6. DIRECT FALLBACK TONE-MAPPER (IF FBO RENDER TARGETS ARE UNAVAILABLE)
+   * Single-pass variant that renders directly to the default screen framebuffer.
+   * ========================================================================== */
+  var DIRECT_TONEMAP_SNIPPET = [
+    '  vec3 finalColor = max(accumLight, vec3(0.0));',
+    '  vec3 x = finalColor * 1.15;',
+    '  vec3 mapped = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);',
+    '  gl_FragColor = vec4(pow(mapped, vec3(1.0 / 2.2)), 1.0);'
+  ].join('\n');
+
+  /* Build the direct single-pass fallback shader from the primary Kerr raytracer */
+  var RAYTRACE_DIRECT_FRAG = RAYTRACE_FRAG.replace(
+    [
+      '  vec3 finalColor = max(accumLight, vec3(0.0));',
+      '  if (uHdrEncode > 0.5) {',
+      '    finalColor = finalColor / (finalColor + vec3(2.0));',
+      '  }',
+      '',
+      '  gl_FragColor = vec4(finalColor, 1.0);'
+    ].join('\n'),
+    DIRECT_TONEMAP_SNIPPET
+  );
+
+
+  function compileShader(gl, type, source) {
+    var shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      var info = gl.getShaderInfoLog(shader) || "Unknown shader compile error";
+      gl.deleteShader(shader);
+      throw new Error("Shader compilation failed:\n" + info);
+    }
+    return shader;
+  }
+
+  function createProgram(gl, vertSrc, fragSrc, uniformNames) {
+    var vs = compileShader(gl, gl.VERTEX_SHADER, vertSrc);
+    var fs = compileShader(gl, gl.FRAGMENT_SHADER, fragSrc);
+    var program = gl.createProgram();
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      var info = gl.getProgramInfoLog(program) || "Unknown program link error";
+      gl.deleteProgram(program);
+      throw new Error("Program link failed:\n" + info);
+    }
+    var uniforms = {};
+    for (var i = 0; i < uniformNames.length; i++) {
+      uniforms[uniformNames[i]] = gl.getUniformLocation(program, uniformNames[i]);
+    }
+    return {
+      program: program,
+      aPosition: gl.getAttribLocation(program, "aPosition"),
+      uniforms: uniforms
+    };
+  }
+
+  function createRenderTarget(gl, width, height, useFloat16) {
+    var tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    if (useFloat16) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, width, height, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
+
+    var fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+
+    var status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.deleteTexture(tex);
+      gl.deleteFramebuffer(fbo);
+      return null;
+    }
+
+    return { fbo: fbo, texture: tex, width: width, height: height };
+  }
+
+  function destroyRenderTarget(gl, target) {
+    if (!target) { return; }
+    if (target.texture) { gl.deleteTexture(target.texture); }
+    if (target.fbo) { gl.deleteFramebuffer(target.fbo); }
+  }
+
+  function showError(msg) {
+    var el = document.getElementById("fallback");
+    var msgEl = document.getElementById("fallback-msg");
+    if (msgEl && msg) { msgEl.textContent = msg; }
+    if (el) { el.classList.add("visible"); }
+  }
+
+  var state = {
+    spin: 0.998,
+    camR: 23.5,
+    camTheta: 1.43,
+    camPhi: 0.35,
+    camRoll: 0.09,
+    fov: 44,
+    diskOuter: 15.0,
+    diskDensity: 1.2,
+    diskTemp: 6200,
+    dopplerStrength: 1.0,
+    flowSpeed: 1.0,
+    showErgosphere: false,
+    showJets: false,
+    showGrid: false,
+    bloomIntensity: 0.9,
+    exposure: 1.15,
+    simTime: 0.0
+  };
+  state.camBasis = computeOrbitCamBasis(state.camTheta, state.camPhi, state.camRoll);
+
+  var horizons = computeHorizons(state.spin);
+  var rIsco = computeISCO(state.spin);
+
+  var canvas = document.getElementById("gl-canvas");
+  var attrs = {
+    antialias: false,
+    depth: false,
+    stencil: false,
+    alpha: false,
+    powerPreference: "high-performance",
+    preserveDrawingBuffer: false
+  };
+
+  var gl = canvas.getContext("webgl2", attrs);
+  var isWebGL2 = !!gl;
+  if (!gl) {
+    gl = canvas.getContext("webgl", attrs) || canvas.getContext("experimental-webgl", attrs);
+  }
+  if (!gl) {
+    showError("WebGL is not available in this browser or hardware acceleration is disabled.");
+    return;
+  }
+
+  var useFloat16 = false;
+  var directMode = false;
+
+  if (isWebGL2) {
+    var extFloat = gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float");
+    if (extFloat) {
+      var probe = createRenderTarget(gl, 4, 4, true);
+      if (probe) {
+        useFloat16 = true;
+        destroyRenderTarget(gl, probe);
+      }
+    }
+  }
+  if (!useFloat16) {
+    var probe8 = createRenderTarget(gl, 4, 4, false);
+    if (probe8) {
+      destroyRenderTarget(gl, probe8);
+    } else {
+      directMode = true;
+    }
+  }
+
+  var quadBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+
+  var rayUniforms = [
+    "uResolution", "uTime", "uHdrEncode",
+    "uCamR", "uCamTheta", "uCamPhi", "uCamRight", "uCamUp", "uCamForward", "uFov",
+    "uSpin", "uRPlus", "uIsco",
+    "uDiskOuter", "uDiskDensity", "uDiskTemp", "uDopplerStrength", "uFlowSpeed",
+    "uShowErgosphere", "uShowJets", "uShowGrid"
+  ];
+
+  var programs = {};
+  try {
+    if (directMode) {
+      programs.raytrace = createProgram(gl, FULLSCREEN_VERT, RAYTRACE_DIRECT_FRAG, rayUniforms);
+    } else {
+      programs.raytrace = createProgram(gl, FULLSCREEN_VERT, RAYTRACE_FRAG, rayUniforms);
+      programs.bright = createProgram(gl, FULLSCREEN_VERT, BRIGHT_FRAG, ["uSceneTex", "uThreshold", "uHdrEncode"]);
+      programs.blur = createProgram(gl, FULLSCREEN_VERT, BLUR_FRAG, ["uTex", "uDirection", "uTexelSize", "uHdrEncode"]);
+      programs.composite = createProgram(gl, FULLSCREEN_VERT, COMPOSITE_FRAG, [
+        "uSceneTex", "uBloomTightTex", "uBloomWideTex", "uBloomIntensity", "uExposure", "uHdrEncode"
+      ]);
+    }
+  } catch (err) {
+    showError(err && err.message ? err.message : "Failed to initialize WebGL shaders.");
+    return;
+  }
+
+  var targets = { scene: null, bloomHalfA: null, bloomHalfB: null, bloomQuarterA: null, bloomQuarterB: null };
+  var displayWidth = 1;
+  var displayHeight = 1;
+  var renderWidth = 1;
+  var renderHeight = 1;
+
+  function rebuildTargets() {
+    if (directMode) { return; }
+    destroyRenderTarget(gl, targets.scene);
+    destroyRenderTarget(gl, targets.bloomHalfA);
+    destroyRenderTarget(gl, targets.bloomHalfB);
+    destroyRenderTarget(gl, targets.bloomQuarterA);
+    destroyRenderTarget(gl, targets.bloomQuarterB);
+
+    var w = Math.max(2, renderWidth);
+    var h = Math.max(2, renderHeight);
+    var hw = Math.max(2, Math.floor(w * 0.5));
+    var hh = Math.max(2, Math.floor(h * 0.5));
+    var qw = Math.max(2, Math.floor(w * 0.25));
+    var qh = Math.max(2, Math.floor(h * 0.25));
+
+    targets.scene = createRenderTarget(gl, w, h, useFloat16);
+    targets.bloomHalfA = createRenderTarget(gl, hw, hh, useFloat16);
+    targets.bloomHalfB = createRenderTarget(gl, hw, hh, useFloat16);
+    targets.bloomQuarterA = createRenderTarget(gl, qw, qh, useFloat16);
+    targets.bloomQuarterB = createRenderTarget(gl, qw, qh, useFloat16);
+
+    if (!targets.scene || !targets.bloomHalfA || !targets.bloomQuarterA) {
+      directMode = true;
+      programs.raytrace = createProgram(gl, FULLSCREEN_VERT, RAYTRACE_DIRECT_FRAG, rayUniforms);
+    }
+  }
+
+  function resize() {
+    var dpr = Math.min(window.devicePixelRatio || 1.0, 2.0);
+    var cssW = Math.max(1, Math.floor(canvas.clientWidth || window.innerWidth));
+    var cssH = Math.max(1, Math.floor(canvas.clientHeight || window.innerHeight));
+    var nextDispW = Math.max(2, Math.floor(cssW * dpr));
+    var nextDispH = Math.max(2, Math.floor(cssH * dpr));
+    var effScale = Math.min(dpr, 1.35);
+    var nextRendW = Math.max(2, Math.floor(cssW * effScale));
+    var nextRendH = Math.max(2, Math.floor(cssH * effScale));
+
+    if (
+      nextDispW === displayWidth &&
+      nextDispH === displayHeight &&
+      nextRendW === renderWidth &&
+      nextRendH === renderHeight &&
+      (directMode || targets.scene)
+    ) {
+      return;
+    }
+
+    displayWidth = nextDispW;
+    displayHeight = nextDispH;
+    renderWidth = nextRendW;
+    renderHeight = nextRendH;
+    canvas.width = nextDispW;
+    canvas.height = nextDispH;
+    rebuildTargets();
+  }
+
+  function drawQuad(progInfo) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
+    gl.enableVertexAttribArray(progInfo.aPosition);
+    gl.vertexAttribPointer(progInfo.aPosition, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  function runBlurPass(sourceTexture, destTarget, dirX, dirY, hdrEncode) {
+    var blur = programs.blur;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, destTarget.fbo);
+    gl.viewport(0, 0, destTarget.width, destTarget.height);
+    gl.useProgram(blur.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
+    gl.uniform1i(blur.uniforms.uTex, 0);
+    gl.uniform2f(blur.uniforms.uDirection, dirX, dirY);
+    gl.uniform2f(blur.uniforms.uTexelSize, 1.0 / destTarget.width, 1.0 / destTarget.height);
+    gl.uniform1f(blur.uniforms.uHdrEncode, hdrEncode);
+    drawQuad(blur);
+  }
+
+  function render() {
+    var hdrEncode = useFloat16 ? 0.0 : 1.0;
+    var ray = programs.raytrace;
+
+    if (directMode) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, displayWidth, displayHeight);
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.scene.fbo);
+      gl.viewport(0, 0, targets.scene.width, targets.scene.height);
+    }
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.BLEND);
+    gl.useProgram(ray.program);
+    var u = ray.uniforms;
+    var passW = directMode ? displayWidth : targets.scene.width;
+    var passH = directMode ? displayHeight : targets.scene.height;
+
+    gl.uniform2f(u.uResolution, passW, passH);
+    gl.uniform1f(u.uTime, state.simTime);
+    gl.uniform1f(u.uHdrEncode, hdrEncode);
+
+    gl.uniform1f(u.uCamR, state.camR);
+    gl.uniform1f(u.uCamTheta, state.camTheta);
+    gl.uniform1f(u.uCamPhi, state.camPhi);
+    gl.uniform3f(u.uCamRight, state.camBasis.right[0], state.camBasis.right[1], state.camBasis.right[2]);
+    gl.uniform3f(u.uCamUp, state.camBasis.up[0], state.camBasis.up[1], state.camBasis.up[2]);
+    gl.uniform3f(u.uCamForward, state.camBasis.forward[0], state.camBasis.forward[1], state.camBasis.forward[2]);
+    gl.uniform1f(u.uFov, state.fov);
+
+    gl.uniform1f(u.uSpin, state.spin);
+    gl.uniform1f(u.uRPlus, horizons.rPlus);
+    gl.uniform1f(u.uIsco, rIsco);
+
+    gl.uniform1f(u.uDiskOuter, state.diskOuter);
+    gl.uniform1f(u.uDiskDensity, state.diskDensity);
+    gl.uniform1f(u.uDiskTemp, state.diskTemp);
+    gl.uniform1f(u.uDopplerStrength, state.dopplerStrength);
+    gl.uniform1f(u.uFlowSpeed, state.flowSpeed);
+    gl.uniform1f(u.uShowErgosphere, state.showErgosphere ? 1.0 : 0.0);
+    gl.uniform1f(u.uShowJets, state.showJets ? 1.0 : 0.0);
+    gl.uniform1f(u.uShowGrid, state.showGrid ? 1.0 : 0.0);
+
+    drawQuad(ray);
+
+    if (directMode) { return; }
+
+    var bright = programs.bright;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targets.bloomHalfA.fbo);
+    gl.viewport(0, 0, targets.bloomHalfA.width, targets.bloomHalfA.height);
+    gl.useProgram(bright.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, targets.scene.texture);
+    gl.uniform1i(bright.uniforms.uSceneTex, 0);
+    gl.uniform1f(bright.uniforms.uThreshold, 0.72);
+    gl.uniform1f(bright.uniforms.uHdrEncode, hdrEncode);
+    drawQuad(bright);
+
+    runBlurPass(targets.bloomHalfA.texture, targets.bloomHalfB, 1.15, 0.0, hdrEncode);
+    runBlurPass(targets.bloomHalfB.texture, targets.bloomHalfA, 0.0, 1.0, hdrEncode);
+    runBlurPass(targets.bloomHalfA.texture, targets.bloomQuarterA, 1.55, 0.0, hdrEncode);
+    runBlurPass(targets.bloomQuarterA.texture, targets.bloomQuarterB, 0.0, 1.35, hdrEncode);
+    runBlurPass(targets.bloomQuarterB.texture, targets.bloomQuarterA, 2.1, 0.0, hdrEncode);
+    runBlurPass(targets.bloomQuarterA.texture, targets.bloomQuarterB, 0.0, 1.85, hdrEncode);
+
+    var comp = programs.composite;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, displayWidth, displayHeight);
+    gl.useProgram(comp.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, targets.scene.texture);
+    gl.uniform1i(comp.uniforms.uSceneTex, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, targets.bloomHalfA.texture);
+    gl.uniform1i(comp.uniforms.uBloomTightTex, 1);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, targets.bloomQuarterB.texture);
+    gl.uniform1i(comp.uniforms.uBloomWideTex, 2);
+    gl.uniform1f(comp.uniforms.uBloomIntensity, state.bloomIntensity);
+    gl.uniform1f(comp.uniforms.uExposure, state.exposure);
+    gl.uniform1f(comp.uniforms.uHdrEncode, hdrEncode);
+    drawQuad(comp);
+  }
+
+  var lastTime = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.05, Math.max(0.0, (now - lastTime) * 0.001));
+    lastTime = now;
+    state.simTime += dt;
+    resize();
+    render();
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener("resize", resize);
+  resize();
+  requestAnimationFrame(frame);
+})();
+  </script>
+</body>
+</html>
