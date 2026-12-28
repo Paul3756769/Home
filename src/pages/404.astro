@@ -1,12 +1,14 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, "");
 ---
 
 <BaseLayout page_title="404">
   <h1>Page does not exist</h1>
   <img src="/Homepage/404.gif" alt="404" />
   <p>Sorry for that.</p>
-  <p class="back"><a href="/">back home</a></p>
+  <p class="back"><a href={`${base}/`}>back home</a></p>
 </BaseLayout>
 
 <style>
