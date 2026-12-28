@@ -3,20 +3,31 @@ import BaseLayout from "../layouts/BaseLayout.astro";
 ---
 
 <BaseLayout page_title="404">
-  <div class="content-box">
-    <h1>Page does not exist</h1>
-    <img src="/Homepage/404.gif" alt="404" />
-    <p>Sorry for that.</p>
-  </div>
+  <h1>Page does not exist</h1>
+  <img src="/Homepage/404.gif" alt="404" />
+  <p>Sorry for that.</p>
+  <p class="back"><a href="/">← home</a></p>
 </BaseLayout>
 
 <style>
-  .content-box {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    text-align: center;
+  h1 {
+    margin: 0 0 1rem;
+    font-size: 1.75rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+
+  img {
+    max-width: 100%;
+    display: block;
+    margin-bottom: 1rem;
+  }
+
+  p {
+    margin: 0;
+  }
+
+  .back {
+    margin-top: 1.5rem;
   }
 </style>
-

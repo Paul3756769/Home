@@ -1,25 +1,38 @@
 ---
 import BaseLayout from "../layouts/BaseLayout.astro";
+import SocialLinks from "../components/SocialLinks.astro";
 ---
 
 <BaseLayout>
-  <div class="content-box">
-    <h1>Hi there! I am <span class="name-highlight">Paul</span></h1>
-    <p>Nice to meet you!!</p>
+  <h1>Hi there! I am <span class="muted">Paul</span></h1>
+  <p>Nice to meet you!!</p>
+
+  <p class="vibe-link">
+    <a href="/vibe/">feel my vibe →</a>
+  </p>
+
+  <div class="socials-row">
+    <SocialLinks />
   </div>
 </BaseLayout>
 
 <style>
-  .content-box {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-    text-align: center;
+  h1 {
+    margin: 0 0 0.25rem;
+    font-size: 1.75rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
   }
 
-  .name-highlight {
-    color: #878787;
+  p {
+    margin: 0;
+  }
+
+  .vibe-link {
+    margin-top: 2rem;
+  }
+
+  .socials-row {
+    margin-top: 2.5rem;
   }
 </style>
-
