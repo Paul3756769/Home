@@ -371,8 +371,8 @@ function computeCaptured(eng) {
 
 function renderPlayerStrips(eng) {
   const mode = modeSelect.value;
-  const wLabel = mode === 'eve' ? 'ApexNN (White)' : mode === 'black' ? 'ApexNN (White)' : 'You (White)';
-  const bLabel = mode === 'eve' ? 'ApexNN (Black)' : mode === 'white' ? 'ApexNN (Black)' : 'You (Black)';
+  const wLabel = mode === 'eve' ? 'Engine (White)' : mode === 'black' ? 'Engine (White)' : 'You (White)';
+  const bLabel = mode === 'eve' ? 'Engine (Black)' : mode === 'white' ? 'Engine (Black)' : 'You (Black)';
 
   const topIsWhite = flipped;
   topPlayerName.textContent = topIsWhite ? wLabel : bLabel;
